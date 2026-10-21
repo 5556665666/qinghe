@@ -132,5 +132,6 @@ def create_app():
 
 if __name__ == '__main__':
     app = create_app()
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # 端口 5001：Cloud Studio 等云端 IDE 会占用 5000，本地也无需改回
+    app.run(debug=True, host='0.0.0.0', port=5001)
 
