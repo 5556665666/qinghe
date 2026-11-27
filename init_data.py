@@ -375,6 +375,14 @@ SELLER_SEEDS = [
     },
 ]
 
+# 项目已改为「青禾农场」果蔬农产品单店模式，分类 / 店铺 / 商品使用专属种子数据
+from seed_farm_data import CATEGORY_SEEDS as FARM_CATEGORY_SEEDS
+from seed_farm_data import SELLER_SEEDS as FARM_SELLER_SEEDS
+from seed_farm_data import seed_activities, seed_conversation
+
+CATEGORY_SEEDS = FARM_CATEGORY_SEEDS
+SELLER_SEEDS = FARM_SELLER_SEEDS
+
 BUYER_SEEDS = [
     {
         "username": "buyer1",
@@ -488,6 +496,9 @@ def ensure_seller(seed, categories):
             review_count=product_seed["review_count"],
             tags=product_seed["tags"],
             images=json.dumps(product_seed["images"], ensure_ascii=False),
+            unit=product_seed.get("unit"),
+            origin=product_seed.get("origin"),
+            fresh_days=product_seed.get("fresh_days"),
         )
         db.session.add(product)
 
@@ -693,6 +704,54 @@ def sync_product_stats():
         product.rating = round(sum(r.rating for r in reviews) / len(reviews), 1)
 
 
+def ensure_risk_demo_buyer():
+    """生成一个高风险买家（buyer5），用于演示恶意 / 胡乱评价检测。"""
+    buyer = User.query.filter_by(username="buyer5").first()
+    if buyer and Review.query.filter_by(user_id=buyer.id).count() > 0:
+        return
+
+    if not buyer:
+        buyer = User(
+            username="buyer5",
+            email="buyer5@test.com",
+            role=UserRole.BUYER,
+            phone="13900000005",
+            address="浙江省杭州市西湖区文三路 100 号 5 幢 302",
+        )
+        buyer.set_password("123456")
+        buyer.created_at = datetime.utcnow() - timedelta(days=2)
+        db.session.add(buyer)
+        db.session.flush()
+
+    products = Product.query.filter_by(status="active").order_by(Product.id).limit(4).all()
+    if len(products) < 4:
+        return
+
+    now = datetime.utcnow()
+    # 1 条恶意差评 + 2 条随意差评 + 1 条正常好评，全部集中在 24 小时内
+    demo_reviews = [
+        (products[0], 1, "差"),
+        (products[1], 2, ""),
+        (products[2], 2, "一般般吧"),
+        (products[3], 5, "还行"),
+    ]
+    for index, (product, rating, content) in enumerate(demo_reviews):
+        exists = Review.query.filter_by(user_id=buyer.id, product_id=product.id).first()
+        if exists:
+            continue
+        db.session.add(
+            Review(
+                user_id=buyer.id,
+                product_id=product.id,
+                order_id=None,
+                rating=rating,
+                content=content,
+                created_at=now - timedelta(hours=1.5 * (len(demo_reviews) - index)),
+            )
+        )
+    db.session.commit()
+
+
 def print_summary():
     print("Seed data is ready.")
     print(f"Users: {User.query.count()}")
@@ -705,12 +764,11 @@ def print_summary():
     print("")
     print("Accounts:")
     print("  admin   / admin123")
-    print("  seller1 / 123456")
-    print("  seller2 / 123456")
-    print("  seller3 / 123456")
+    print("  seller1 / 123456  （青禾农场店主）")
     print("  buyer1  / 123456")
     print("  buyer2  / 123456")
     print("  buyer3  / 123456")
+    print("  buyer5  / 123456  （高风险评价演示账号）")
 
 
 def init_test_data():
@@ -724,6 +782,9 @@ def init_test_data():
         for seller_seed in SELLER_SEEDS:
             ensure_seller(seller_seed, categories)
 
+        seed_activities()
+        seed_conversation()
+
         buyers = ensure_buyers()
         db.session.commit()
 
@@ -733,6 +794,7 @@ def init_test_data():
         ensure_demo_reviews()
         ensure_demo_favorites()
         ensure_demo_behaviors()
+        ensure_risk_demo_buyer()
         db.session.commit()
 
         sync_product_stats()

@@ -15,8 +15,9 @@ def create_app():
     # 加载配置
     app.config.from_object(Config)
 
-    # 初始化扩展 - 修复CORS配置
-    CORS(app, resources={r"/api/*": {"origins": ["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3001", "http://127.0.0.1:3001"], "supports_credentials": True}})
+    # 初始化扩展 - 小程序 H5 预览会使用随机端口，这里放开 /api/* 的跨域来源
+    # 前端鉴权使用 Authorization: Bearer Token，不依赖 Cookie，因此无需 credentials
+    CORS(app, resources={r"/api/*": {"origins": "*"}})
     db.init_app(app)
     jwt = JWTManager(app)
 
@@ -27,10 +28,12 @@ def create_app():
     from routes.orders import orders_bp
     from routes.cart import cart_bp
     from routes.analytics import analytics_bp
-    from routes.reviews import reviews_bp
+    from routes.reviews import reviews_bp, seller_reviews_bp
     from routes.favorites import favorites_bp
     from routes.seller import seller_bp
     from routes.ai_guide import ai_guide_bp
+    from routes.activities import activity_bp, seller_activity_bp
+    from routes.chat import chat_bp, seller_chat_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(products_bp, url_prefix='/api/products')
@@ -38,20 +41,25 @@ def create_app():
     app.register_blueprint(cart_bp, url_prefix='/api/cart')
     app.register_blueprint(analytics_bp, url_prefix='/api/analytics')
     app.register_blueprint(reviews_bp, url_prefix='/api/reviews')
+    app.register_blueprint(seller_reviews_bp, url_prefix='/api/seller/reviews')
     app.register_blueprint(favorites_bp, url_prefix='/api/favorites')
     app.register_blueprint(seller_bp, url_prefix='/api/seller')
+    app.register_blueprint(activity_bp, url_prefix='/api/activities')
+    app.register_blueprint(seller_activity_bp, url_prefix='/api/seller/activities')
+    app.register_blueprint(chat_bp, url_prefix='/api/chat')
+    app.register_blueprint(seller_chat_bp, url_prefix='/api/seller/chat')
     app.register_blueprint(ai_guide_bp, url_prefix='/api/ai')
 
     # 健康检查
     @app.route('/health')
     def health_check():
-        return jsonify({'status': 'ok', 'message': '智慧零售交易系统运行中'}), 200
+        return jsonify({'status': 'ok', 'message': '青禾农场生鲜直供系统运行中'}), 200
 
     # 首页
     @app.route('/')
     def index():
         return jsonify({
-            'message': '欢迎使用智慧零售交易系统 API',
+            'message': '欢迎使用青禾农场生鲜直供系统 API',
             'version': '1.0.0',
             'endpoints': {
                 'auth': '/api/auth',
@@ -91,6 +99,20 @@ def create_app():
             ('users', 'member_level', 'VARCHAR(20)'),
             ('orders', 'store_id', 'INT'),
             ('users', 'pay_password_hash', 'VARCHAR(256)'),
+            # 农产品场景新增字段（老库升级用，列已存在时会报错并忽略）
+            ('products', 'unit', 'VARCHAR(20)'),
+            ('products', 'origin', 'VARCHAR(100)'),
+            ('products', 'fresh_days', 'INT'),
+            ('products', 'activity_price', 'FLOAT'),
+            ('products', 'activity_start_at', 'DATETIME'),
+            ('products', 'activity_end_at', 'DATETIME'),
+            ('orders', 'discount_amount', 'FLOAT'),
+            ('orders', 'activity_title', 'VARCHAR(120)'),
+            # 物流链路与卖家评价回复（老库升级用）
+            ('orders', 'carrier', 'VARCHAR(50)'),
+            ('orders', 'tracking_no', 'VARCHAR(60)'),
+            ('reviews', 'seller_reply', 'TEXT'),
+            ('reviews', 'replied_at', 'DATETIME'),
         ]
         for table, column, ddl_type in legacy_columns:
             try:

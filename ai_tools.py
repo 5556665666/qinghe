@@ -8,7 +8,7 @@
 """
 from sqlalchemy import or_
 
-from models import Category, Product, Review
+from models import Category, Product, Review, effective_price
 
 SORT_FIELDS = {"sales", "price", "rating", "review_count", "created_at"}
 
@@ -18,8 +18,8 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "list_categories",
             "description": (
-                "列出平台全部商品分类及其分类 id。当买家用口语提到品类（如「耳机」「零食」「夏装」）时，"
-                "先调用本工具确认平台确实有该分类，再决定用分类还是关键词检索。"
+                "列出本店全部商品分类及其分类 id。当买家用口语提到品类（如「水果」「叶菜」「干货」）时，"
+                "先调用本工具确认本店确实有该分类，再决定用分类还是关键词检索。"
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -29,7 +29,7 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "search_products",
             "description": (
-                "按关键词、分类、价格区间、最低评分检索平台在售商品，"
+                "按关键词、分类、价格区间、最低评分检索本店在售商品，"
                 "返回匹配商品的价格、原价、评分、评价数、销量、库存、分类与店铺。"
                 "只要买家的需求涉及具体商品、预算或品质要求，就必须调用本工具拿真实结果，"
                 "绝对不要凭空编造商品。如果第一次没查到合适的，可以调整条件（换关键词、换分类、放宽价格）再查。"
@@ -94,7 +94,8 @@ def _product_brief(product):
         "name": product.name,
         "category_id": product.category_id,
         "category_name": product.category.name if product.category else "",
-        "price": product.price,
+        "price": effective_price(product),
+        "list_price": product.price,
         "original_price": product.original_price,
         "rating": product.rating,
         "review_count": product.review_count,

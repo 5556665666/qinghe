@@ -106,6 +106,12 @@ STORE_SEEDS = {
     ],
 }
 
+# 单店模式：青禾农场的门店改为「直营总店 + 产地仓 + 自提点」，
+# 门店维度的库存与销售拆分逻辑保持不变。
+from seed_farm_data import STORE_SEEDS as FARM_STORE_SEEDS  # noqa: E402
+
+STORE_SEEDS = FARM_STORE_SEEDS
+
 # 买家画像种子：性别 / 年龄段 / 城市，用来生成有区分度的群像
 BUYER_TEMPLATES = [
     ("male", 22, "北京", "北京市朝阳区建国路88号"),

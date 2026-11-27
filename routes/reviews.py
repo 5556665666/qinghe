@@ -1,10 +1,13 @@
 """Review routes."""
+from datetime import datetime
+
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from models import Order, Product, Review, User, UserRole, db
+from models import Order, Product, Review, Shop, User, UserRole, db
 
 reviews_bp = Blueprint("reviews", __name__)
+seller_reviews_bp = Blueprint("seller_reviews", __name__)
 
 
 def _sync_product_stats(product_id):
@@ -189,3 +192,124 @@ def get_my_reviews():
         "total": pagination.total,
         "page": page,
     }), 200
+
+
+def _get_seller_shop(current_user_id):
+    user = User.query.get(current_user_id)
+    if not user or user.role not in [UserRole.SELLER, UserRole.ADMIN]:
+        return None, (jsonify({"error": "只有卖家可以查看评价"}), 403)
+    if user.role == UserRole.ADMIN:
+        return None, None
+    shop = Shop.query.filter_by(owner_id=current_user_id).first()
+    if not shop:
+        return None, (jsonify({"error": "您还没有店铺"}), 404)
+    return shop, None
+
+
+@seller_reviews_bp.route("", methods=["GET"], strict_slashes=False)
+@jwt_required()
+def list_seller_reviews():
+    """卖家端评价列表：本店商品的买家评价 + 评分汇总，买家提交后即可实时看到。"""
+    current_user_id = int(get_jwt_identity())
+    shop, error = _get_seller_shop(current_user_id)
+    if error:
+        return error
+
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 10, type=int)
+    rating = request.args.get("rating", type=int)
+    keyword = (request.args.get("keyword") or "").strip()
+    reply_state = request.args.get("reply_state")  # replied / pending
+
+    product_query = db.session.query(Product.id)
+    if shop is not None:
+        product_query = product_query.filter(Product.shop_id == shop.id)
+    product_ids = [row[0] for row in product_query.all()]
+
+    if not product_ids:
+        return jsonify({
+            "reviews": [], "total": 0, "page": page,
+            "summary": {"total": 0, "avg_rating": 0, "good_rate": 0,
+                        "replied": 0, "pending": 0, "distribution": {}},
+        }), 200
+
+    base = Review.query.filter(Review.product_id.in_(product_ids))
+    all_reviews = base.all()
+
+    distribution = {str(star): 0 for star in range(5, 0, -1)}
+    for item in all_reviews:
+        key = str(item.rating)
+        distribution[key] = distribution.get(key, 0) + 1
+    total = len(all_reviews)
+    avg_rating = round(sum(item.rating for item in all_reviews) / total, 1) if total else 0
+    good_rate = round(
+        sum(1 for item in all_reviews if item.rating >= 4) * 100 / total, 1
+    ) if total else 0
+    replied_count = sum(1 for item in all_reviews if item.seller_reply)
+
+    query = base
+    if rating:
+        query = query.filter(Review.rating == rating)
+    if reply_state == "replied":
+        query = query.filter(Review.seller_reply.isnot(None))
+    elif reply_state == "pending":
+        query = query.filter(Review.seller_reply.is_(None))
+    if keyword:
+        like = f"%{keyword}%"
+        query = query.join(Product, Review.product_id == Product.id).filter(
+            db.or_(
+                Review.content.ilike(like),
+                Product.name.ilike(like),
+                Review.seller_reply.ilike(like),
+            )
+        )
+
+    pagination = query.order_by(Review.created_at.desc()).paginate(
+        page=page, per_page=per_page, error_out=False
+    )
+
+    return jsonify({
+        "reviews": [review.to_dict() for review in pagination.items],
+        "total": pagination.total,
+        "page": page,
+        "per_page": per_page,
+        "pages": pagination.pages,
+        "summary": {
+            "total": total,
+            "avg_rating": avg_rating,
+            "good_rate": good_rate,
+            "replied": replied_count,
+            "pending": total - replied_count,
+            "distribution": distribution,
+        },
+    }), 200
+
+
+@seller_reviews_bp.route("/<int:review_id>/reply", methods=["POST"])
+@jwt_required()
+def reply_review(review_id):
+    """卖家回复买家评价，买家商品页可立即看到。"""
+    current_user_id = int(get_jwt_identity())
+    shop, error = _get_seller_shop(current_user_id)
+    if error:
+        return error
+
+    review = Review.query.get(review_id)
+    if not review:
+        return jsonify({"error": "评价不存在"}), 404
+
+    product = Product.query.get(review.product_id)
+    if shop is not None and (not product or product.shop_id != shop.id):
+        return jsonify({"error": "无权回复该评价"}), 403
+
+    data = request.get_json() or {}
+    reply = (data.get("reply") or "").strip()
+    if not reply:
+        return jsonify({"error": "请填写回复内容"}), 400
+    if len(reply) > 500:
+        return jsonify({"error": "回复内容不能超过 500 字"}), 400
+
+    review.seller_reply = reply
+    review.replied_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({"message": "回复成功", "review": review.to_dict()}), 200

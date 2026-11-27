@@ -21,6 +21,7 @@ from models import (
     Order,
     OrderItem,
     Product,
+    Review,
     Shop,
     Store,
     StoreStock,
@@ -1138,6 +1139,8 @@ def _seller_order_dict(order, shop):
         "payment_method": order.payment_method,
         "shipping_address": order.shipping_address,
         "remark": order.remark,
+        "carrier": order.carrier,
+        "tracking_no": order.tracking_no,
         "items": items,
         "created_at": order.created_at.isoformat() if order.created_at else None,
         "paid_at": order.paid_at.isoformat() if order.paid_at else None,
@@ -1518,6 +1521,347 @@ def update_shop_product_stock(product_id):
                 "delta": delta,
                 "store_stock": row.to_dict(),
                 "product_stock": product.stock,
+            }
+        ),
+        200,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. 买家信誉与行为画像（防恶意 / 胡乱评价）
+# ---------------------------------------------------------------------------
+
+def _mask_phone(phone):
+    phone = (phone or "").strip()
+    if len(phone) < 7:
+        return phone or "未填写"
+    return f"{phone[:3]}****{phone[-4:]}"
+
+
+@seller_bp.route("/buyers/<int:buyer_id>/profile", methods=["GET"])
+@jwt_required()
+def get_buyer_profile(buyer_id):
+    """卖家查看单个买家的信誉、消费与评价行为，辅助识别恶意/胡乱评价。"""
+    _, shop, error = _require_seller()
+    if error:
+        return error
+
+    buyer = User.query.get(buyer_id)
+    if not buyer or buyer.role != UserRole.BUYER:
+        return jsonify({"error": "买家不存在"}), 404
+
+    product_ids = [
+        row[0] for row in db.session.query(Product.id).filter(Product.shop_id == shop.id).all()
+    ]
+
+    orders = []
+    if product_ids:
+        orders = (
+            db.session.query(Order)
+            .join(OrderItem, Order.id == OrderItem.order_id)
+            .join(Product, OrderItem.product_id == Product.id)
+            .filter(Product.shop_id == shop.id, Order.buyer_id == buyer_id)
+            .distinct()
+            .order_by(Order.created_at.desc())
+            .all()
+        )
+    reviews = []
+    if product_ids:
+        reviews = (
+            Review.query.filter(Review.user_id == buyer_id, Review.product_id.in_(product_ids))
+            .order_by(Review.created_at.desc())
+            .all()
+        )
+
+    if not orders and not reviews:
+        return jsonify({"error": "该买家与本店暂无订单或评价往来"}), 403
+
+    now = datetime.utcnow()
+    completed_orders = [order for order in orders if order.status == "completed"]
+    cancelled_orders = [order for order in orders if order.status == "cancelled"]
+
+    # 本店消费金额与件数（只统计本店商品）
+    total_spent = 0.0
+    purchased_items = 0
+    for order in completed_orders:
+        for item in order.items:
+            if item.product and item.product.shop_id == shop.id:
+                total_spent += item.subtotal or 0
+                purchased_items += item.quantity or 0
+
+    review_count = len(reviews)
+    avg_rating = round(sum(r.rating for r in reviews) / review_count, 1) if review_count else 0
+    low_reviews = [r for r in reviews if (r.rating or 0) <= 2]
+    short_reviews = [
+        r
+        for r in reviews
+        if len((r.content or "").strip()) < 5 and not r.images
+    ]
+    unlinked_reviews = [r for r in reviews if not r.order_id]
+
+    # 24 小时内连发多条评价，疑似批量刷评
+    recent_cutoff = now - timedelta(hours=24)
+    rapid_reviews = [r for r in reviews if r.created_at and r.created_at >= recent_cutoff]
+
+    # 评价绑定的订单是否真的包含该商品且已完成
+    invalid_reviews = []
+    for review in reviews:
+        if not review.order_id:
+            continue
+        order = Order.query.get(review.order_id)
+        contains = order and any(
+            item.product_id == review.product_id for item in order.items
+        )
+        if not order or order.buyer_id != buyer.id or not contains:
+            invalid_reviews.append(review)
+
+    # 同一商品被连续打低分
+    low_product_counter = Counter(r.product_id for r in low_reviews)
+    repeated_low = [pid for pid, count in low_product_counter.items() if count >= 2]
+
+    score = 100
+    flags = []
+
+    low_ratio = len(low_reviews) / review_count if review_count else 0
+    short_ratio = len(short_reviews) / review_count if review_count else 0
+
+    if review_count >= 3 and low_ratio >= 0.4:
+        score -= 20
+        flags.append(
+            {
+                "code": "high_low_rating",
+                "level": "high",
+                "label": "差评占比偏高",
+                "detail": f"共 {review_count} 条评价，其中 {len(low_reviews)} 条为 1-2 星，占比 {round(low_ratio * 100)}%",
+                "advice": "建议核对对应订单的履约记录，必要时在回复中说明事实并保留凭证。",
+            }
+        )
+    elif review_count >= 3 and low_ratio >= 0.25:
+        score -= 10
+        flags.append(
+            {
+                "code": "medium_low_rating",
+                "level": "medium",
+                "label": "差评比例需关注",
+                "detail": f"1-2 星评价占比 {round(low_ratio * 100)}%，高于店铺平均水平",
+                "advice": "可主动联系买家了解问题，优先解决售后诉求。",
+            }
+        )
+
+    if review_count >= 3 and short_ratio >= 0.6:
+        score -= 12
+        flags.append(
+            {
+                "code": "vague_reviews",
+                "level": "medium",
+                "label": "空泛短评集中",
+                "detail": f"{len(short_reviews)} 条评价无文字或不足 5 字，且未上传图片",
+                "advice": "疑似胡乱评价，可在回复中引导买家补充具体问题，便于申诉。",
+            }
+        )
+
+    if len(rapid_reviews) >= 3:
+        score -= 8
+        flags.append(
+            {
+                "code": "rapid_reviews",
+                "level": "medium",
+                "label": "24 小时内集中评价",
+                "detail": f"近 24 小时提交 {len(rapid_reviews)} 条评价，频率异常",
+                "advice": "留意是否为批量差评，建议分批核验订单与商品。",
+            }
+        )
+
+    if review_count >= 3 and len(unlinked_reviews) / review_count >= 0.5:
+        score -= 3
+        flags.append(
+            {
+                "code": "unlinked_history",
+                "level": "info",
+                "label": "历史评价缺少订单凭证",
+                "detail": f"{len(unlinked_reviews)} 条评价未绑定订单（多为历史导入数据）",
+                "advice": "核验时可优先参考已绑定订单的评价。",
+            }
+        )
+
+    if len(cancelled_orders) >= 2:
+        score -= min(len(cancelled_orders) * 3, 12)
+        flags.append(
+            {
+                "code": "frequent_cancel",
+                "level": "medium",
+                "label": "取消订单较多",
+                "detail": f"本店共有 {len(cancelled_orders)} 笔订单被取消",
+                "advice": "下单意愿不稳定，可在发货前再次确认需求。",
+            }
+        )
+
+    if buyer.created_at and (now - buyer.created_at).days <= 7 and low_reviews:
+        score -= 8
+        flags.append(
+            {
+                "code": "new_account_low_rating",
+                "level": "medium",
+                "label": "新账号低分评价",
+                "detail": f"账号注册不足 7 天，已出现 {len(low_reviews)} 条低分评价",
+                "advice": "新号首单差评建议人工回访，确认真实交易体验。",
+            }
+        )
+
+    if invalid_reviews:
+        score -= 25
+        flags.append(
+            {
+                "code": "invalid_review",
+                "level": "high",
+                "label": "评价与订单不匹配",
+                "detail": f"{len(invalid_reviews)} 条评价绑定的订单不含该商品或订单不属于该买家",
+                "advice": "属于明显异常评价，建议收集截图并通过平台申诉处理。",
+            }
+        )
+
+    if repeated_low:
+        score -= 10
+        flags.append(
+            {
+                "code": "repeated_low_same_product",
+                "level": "medium",
+                "label": "同一商品多次低分",
+                "detail": f"{len(repeated_low)} 个商品被该买家低分评价 2 次及以上",
+                "advice": "优先排查商品质量或物流问题，避免同类差评继续累积。",
+            }
+        )
+
+    if len(completed_orders) >= 3 and avg_rating >= 4:
+        score += 5
+
+    score = max(0, min(100, score))
+    if score >= 85:
+        level, level_text, level_color = "low", "信誉良好", "#52c41a"
+    elif score >= 70:
+        level, level_text, level_color = "medium", "需要关注", "#faad14"
+    else:
+        level, level_text, level_color = "high", "高风险买家", "#ff4d2d"
+
+    # 消费行为统计（浏览 / 收藏 / 加购 / 购买）
+    behavior_counter = Counter()
+    last_active = None
+    if product_ids:
+        behaviors = (
+            UserBehavior.query.filter(
+                UserBehavior.user_id == buyer_id,
+                UserBehavior.product_id.in_(product_ids),
+            )
+            .order_by(UserBehavior.created_at.desc())
+            .all()
+        )
+        for behavior in behaviors:
+            behavior_counter[behavior.behavior_type] += 1
+            if not last_active and behavior.created_at:
+                last_active = behavior.created_at
+
+    recent_orders = []
+    for order in orders[:10]:
+        shop_amount = sum(
+            (item.subtotal or 0)
+            for item in order.items
+            if item.product and item.product.shop_id == shop.id
+        )
+        recent_orders.append(
+            {
+                "id": order.id,
+                "order_no": order.order_no,
+                "status": order.status,
+                "status_text": ORDER_STATUS_TEXT.get(order.status, order.status),
+                "shop_amount": round(shop_amount, 2),
+                "created_at": order.created_at.isoformat() if order.created_at else None,
+            }
+        )
+
+    recent_reviews = [
+        {
+            "id": review.id,
+            "product_id": review.product_id,
+            "product_name": review.product.name if review.product else "",
+            "order_id": review.order_id,
+            "rating": review.rating,
+            "content": review.content,
+            "images": review.to_dict().get("images") or [],
+            "seller_reply": review.seller_reply,
+            "created_at": review.created_at.isoformat() if review.created_at else None,
+        }
+        for review in reviews[:10]
+    ]
+
+    timeline = []
+    for order in orders[:8]:
+        timeline.append(
+            {
+                "type": "order",
+                "at": order.created_at.isoformat() if order.created_at else None,
+                "title": f"下单 {order.order_no}",
+                "detail": ORDER_STATUS_TEXT.get(order.status, order.status),
+                "order_id": order.id,
+            }
+        )
+    for review in reviews[:8]:
+        timeline.append(
+            {
+                "type": "review",
+                "at": review.created_at.isoformat() if review.created_at else None,
+                "title": f"评价《{review.product.name if review.product else '-'}》",
+                "detail": f"{review.rating} 星 · {(review.content or '无文字内容')[:30]}",
+                "product_id": review.product_id,
+                "review_id": review.id,
+            }
+        )
+    timeline = [item for item in timeline if item["at"]]
+    timeline.sort(key=lambda item: item["at"], reverse=True)
+
+    return (
+        jsonify(
+            {
+                "buyer": {
+                    "id": buyer.id,
+                    "username": buyer.username,
+                    "nickname": buyer.nickname,
+                    "member_level": buyer.member_level,
+                    "phone": _mask_phone(buyer.phone),
+                    "created_at": buyer.created_at.isoformat() if buyer.created_at else None,
+                    "is_active": buyer.is_active,
+                },
+                "credit": {
+                    "score": score,
+                    "level": level,
+                    "level_text": level_text,
+                    "color": level_color,
+                },
+                "stats": {
+                    "shop_orders": len(orders),
+                    "completed_orders": len(completed_orders),
+                    "cancelled_orders": len(cancelled_orders),
+                    "total_spent": round(total_spent, 2),
+                    "avg_order_value": round(total_spent / len(completed_orders), 2)
+                    if completed_orders
+                    else 0,
+                    "purchased_items": purchased_items,
+                    "review_count": review_count,
+                    "avg_rating": avg_rating,
+                    "low_rating_count": len(low_reviews),
+                    "short_review_count": len(short_reviews),
+                    "unlinked_review_count": len(unlinked_reviews),
+                },
+                "risk_flags": flags,
+                "behavior": {
+                    "view": behavior_counter.get("view", 0),
+                    "collect": behavior_counter.get("collect", 0),
+                    "add_cart": behavior_counter.get("add_cart", 0),
+                    "purchase": behavior_counter.get("purchase", 0),
+                    "last_active_at": last_active.isoformat() if last_active else None,
+                },
+                "recent_orders": recent_orders,
+                "recent_reviews": recent_reviews,
+                "timeline": timeline[:12],
             }
         ),
         200,

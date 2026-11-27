@@ -1,12 +1,15 @@
 """Order routes."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import random
 import time
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from models import CartItem, Order, OrderItem, Product, Shop, Store, User, UserBehavior, UserRole, db
+from models import (
+    Activity, CartItem, Order, OrderItem, OrderTrace, Product, Shop, Store, User,
+    UserBehavior, UserRole, db, effective_price,
+)
 
 orders_bp = Blueprint("orders", __name__)
 
@@ -18,6 +21,69 @@ def generate_order_no():
     timestamp = str(int(time.time()))
     random_str = str(random.randint(1000, 9999))
     return f"ORD{timestamp}{random_str}"
+
+
+DEFAULT_CARRIER = "顺丰速运"
+
+
+def generate_tracking_no(carrier=DEFAULT_CARRIER):
+    prefix = "SF" if "顺丰" in carrier else "YT"
+    return prefix + str(int(time.time()))[-9:] + str(random.randint(10, 99))
+
+
+def add_trace(order, node, description=None, location=None, operator="system", at=None):
+    """往订单链路里追加一个节点。"""
+    trace = OrderTrace(
+        order_id=order.id,
+        node=node,
+        description=description,
+        location=location,
+        operator=operator,
+        created_at=at or datetime.utcnow(),
+    )
+    db.session.add(trace)
+    return trace
+
+
+def ensure_traces(order):
+    """老订单没有轨迹时，按已有时间字段补齐一条完整链路（幂等）。
+
+    只有物流单号/时间凑不出来的情况才省略节点，不做假数据。
+    """
+    if order.traces.count() > 0:
+        return
+
+    add_trace(order, "买家提交订单", "订单创建成功", order.shipping_address, "buyer", order.created_at)
+    if order.paid_at:
+        add_trace(order, "支付成功", "买家已完成付款，等待商家发货", None, "buyer", order.paid_at)
+    if order.shipped_at:
+        store_name = order.store.store_name if order.store else "产地仓"
+        carrier = order.carrier or DEFAULT_CARRIER
+        add_trace(
+            order,
+            "商品已出库",
+            f"{carrier} 已揽收，运单号 {order.tracking_no or '-'}",
+            store_name,
+            "seller",
+            order.shipped_at,
+        )
+        mid = order.shipped_at + timedelta(hours=6)
+        if mid < datetime.utcnow():
+            add_trace(order, "运输中", "包裹已到达转运中心，发往收货城市", "转运中心", "system", mid)
+    if order.completed_at:
+        add_trace(
+            order, "已签收", "买家已确认收货", order.shipping_address, "buyer", order.completed_at
+        )
+    if order.status == "cancelled":
+        add_trace(order, "订单已取消", "订单关闭，库存已恢复", None, "system", order.created_at)
+    db.session.commit()
+
+
+def _traces_payload(order):
+    traces = OrderTrace.query.filter_by(order_id=order.id).order_by(
+        OrderTrace.created_at.asc(), OrderTrace.id.asc()
+    ).all()
+    return [item.to_dict() for item in traces]
 
 
 def _get_order_with_permission(order_id, current_user_id):
@@ -93,21 +159,41 @@ def create_order():
         if product.stock < cart_item.quantity:
             return jsonify({"error": f"商品 {product.name} 库存不足"}), 400
 
-        subtotal = product.price * cart_item.quantity
+        # 限时特价期间按活动价结算
+        unit_price = effective_price(product)
+        subtotal = unit_price * cart_item.quantity
         total_amount += subtotal
         order_items_data.append(
             {
                 "product": product,
                 "quantity": cart_item.quantity,
-                "price": product.price,
+                "price": unit_price,
                 "subtotal": subtotal,
                 "cart_item": cart_item,
             }
         )
 
+    # 满减：在当前店铺进行中的满减活动里，取减免最多的一档
+    discount_amount = 0
+    activity_title = None
+    first_shop_id = order_items_data[0]["product"].shop_id if order_items_data else None
+    if first_shop_id:
+        now = datetime.utcnow()
+        reductions = Activity.query.filter_by(
+            shop_id=first_shop_id, activity_type="full_reduction", status="active"
+        ).all()
+        candidates = [
+            item for item in reductions
+            if item.is_running(now) and (item.threshold_amount or 0) <= total_amount
+        ]
+        if candidates:
+            best = max(candidates, key=lambda item: item.reduce_amount or 0)
+            discount_amount = min(best.reduce_amount or 0, total_amount)
+            activity_title = best.title
+            total_amount = total_amount - discount_amount
+
     # 履约门店：取首个商品所属店铺的总店（没有门店时置空，不影响买家端流程）
     fulfilled_store_id = None
-    first_shop_id = order_items_data[0]["product"].shop_id if order_items_data else None
     if first_shop_id:
         store = (
             Store.query.filter_by(shop_id=first_shop_id, store_type="flagship").first()
@@ -120,6 +206,8 @@ def create_order():
         buyer_id=current_user_id,
         store_id=fulfilled_store_id,
         total_amount=total_amount,
+        discount_amount=discount_amount,
+        activity_title=activity_title,
         status="pending",
         payment_method=data.get("payment_method"),
         shipping_address=data.get("shipping_address") or user.address,
@@ -141,6 +229,14 @@ def create_order():
         item_data["product"].sales += item_data["quantity"]
         db.session.delete(item_data["cart_item"])
 
+    add_trace(
+        order,
+        "买家提交订单",
+        "订单创建成功，等待付款",
+        order.shipping_address,
+        "buyer",
+        order.created_at,
+    )
     db.session.commit()
     return jsonify({"message": "订单创建成功", "order": order.to_dict()}), 201
 
@@ -199,7 +295,49 @@ def get_order(order_id):
     order, error = _get_order_with_permission(order_id, current_user_id)
     if error:
         return error
-    return jsonify({"order": order.to_dict()}), 200
+    ensure_traces(order)
+    return jsonify({"order": order.to_dict(), "traces": _traces_payload(order)}), 200
+
+
+@orders_bp.route("/<int:order_id>/traces", methods=["GET"])
+@jwt_required()
+def list_order_traces(order_id):
+    """订单物流/状态链路，按时间升序返回。"""
+    current_user_id = int(get_jwt_identity())
+    order, error = _get_order_with_permission(order_id, current_user_id)
+    if error:
+        return error
+    ensure_traces(order)
+    return jsonify({"traces": _traces_payload(order)}), 200
+
+
+@orders_bp.route("/<int:order_id>/traces", methods=["POST"])
+@jwt_required()
+def create_order_trace(order_id):
+    """卖家/管理员追加物流节点，例如「到达杭州转运中心」。"""
+    current_user_id = int(get_jwt_identity())
+    order, error = _get_order_with_permission(order_id, current_user_id)
+    if error:
+        return error
+
+    user = User.query.get(current_user_id)
+    if user.role not in [UserRole.SELLER, UserRole.ADMIN]:
+        return jsonify({"error": "只有卖家可以更新物流信息"}), 403
+
+    data = request.get_json(silent=True) or {}
+    node = (data.get("node") or "").strip()
+    if not node:
+        return jsonify({"error": "请填写物流节点"}), 400
+
+    trace = add_trace(
+        order,
+        node,
+        (data.get("description") or "").strip() or None,
+        (data.get("location") or "").strip() or None,
+        "seller",
+    )
+    db.session.commit()
+    return jsonify({"message": "物流信息已更新", "trace": trace.to_dict()}), 201
 
 
 @orders_bp.route("/<int:order_id>/pay", methods=["POST"])
@@ -232,6 +370,7 @@ def pay_order(order_id):
     order.status = "paid"
     order.paid_at = datetime.utcnow()
     order.payment_method = payment_method
+    add_trace(order, "支付成功", "买家已完成付款，等待商家发货", None, "buyer", order.paid_at)
     db.session.commit()
     return jsonify({"message": "支付成功", "order": order.to_dict()}), 200
 
@@ -252,6 +391,20 @@ def ship_order(order_id):
 
     order.status = "shipped"
     order.shipped_at = datetime.utcnow()
+
+    data = request.get_json(silent=True) or {}
+    order.carrier = (data.get("carrier") or DEFAULT_CARRIER).strip()
+    order.tracking_no = (data.get("tracking_no") or "").strip() or generate_tracking_no(order.carrier)
+
+    store_name = order.store.store_name if order.store else "产地仓"
+    add_trace(
+        order,
+        "商品已出库",
+        f"{order.carrier} 已揽收，运单号 {order.tracking_no}",
+        store_name,
+        "seller",
+        order.shipped_at,
+    )
     db.session.commit()
     return jsonify({"message": "发货成功", "order": order.to_dict()}), 200
 
@@ -270,6 +423,9 @@ def complete_order(order_id):
 
     order.status = "completed"
     order.completed_at = datetime.utcnow()
+    add_trace(
+        order, "已签收", "买家已确认收货", order.shipping_address, "buyer", order.completed_at
+    )
 
     for item in order.items:
         behavior = UserBehavior(
@@ -300,5 +456,6 @@ def cancel_order(order_id):
         item.product.stock += item.quantity
         item.product.sales = max(item.product.sales - item.quantity, 0)
 
+    add_trace(order, "订单已取消", "订单关闭，库存已恢复", None, "system")
     db.session.commit()
     return jsonify({"message": "订单已取消", "order": order.to_dict()}), 200
